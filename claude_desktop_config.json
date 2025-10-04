@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "opentimestamps": {
+      "command": "node",
+      "args": [
+        "/path/to/opentimestamps-mcp/build/cli.js"
+      ],
+      "env": {
+        "LOG_LEVEL": "info"
+      }
+    }
+  }
+}
