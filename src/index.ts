@@ -15,16 +15,20 @@ config();
  */
 export async function main() {
   // Get configuration from environment
-  const calendarServers = process.env.OTS_CALENDAR_SERVERS?.split(",") || [];
-  const bitcoinRpcUrl = process.env.BITCOIN_RPC_URL || "";
-  const bitcoinRpcUser = process.env.BITCOIN_RPC_USER || "";
-  const bitcoinRpcPassword = process.env.BITCOIN_RPC_PASSWORD || "";
+  const calendarServersEnv = process.env.OTS_CALENDAR_SERVERS?.trim();
+  const calendarServers = calendarServersEnv && calendarServersEnv.length > 0 
+    ? calendarServersEnv.split(",").map(s => s.trim()).filter(s => s.length > 0)
+    : undefined; // Let OtsClient use its defaults
+    
+  const bitcoinRpcUrl = process.env.BITCOIN_RPC_URL?.trim() || undefined;
+  const bitcoinRpcUser = process.env.BITCOIN_RPC_USER?.trim() || undefined;
+  const bitcoinRpcPassword = process.env.BITCOIN_RPC_PASSWORD?.trim() || undefined;
   
   const config: Config = {
-    calendarServers: calendarServers.length > 0 ? calendarServers : undefined,
-    bitcoinRpcUrl: bitcoinRpcUrl || undefined,
-    bitcoinRpcUser: bitcoinRpcUser || undefined,
-    bitcoinRpcPassword: bitcoinRpcPassword || undefined,
+    calendarServers,
+    bitcoinRpcUrl,
+    bitcoinRpcUser,
+    bitcoinRpcPassword,
   };
   
   const mode =

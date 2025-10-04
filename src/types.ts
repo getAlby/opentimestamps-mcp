@@ -160,6 +160,18 @@ export interface VerifyResult {
   error?: string;
 }
 
+export const GetFullProofSchema = z.object({
+  hash: z.string(),
+});
+
+export type GetFullProofArgs = z.infer<typeof GetFullProofSchema>;
+
+export interface GetFullProofResult {
+  hash: string;
+  ots?: string;
+  found: boolean;
+}
+
 /**
  * Error codes for OpenTimeStamps operations
  */

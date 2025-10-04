@@ -14,12 +14,16 @@ import {
   UpgradeResult,
   VerifyProofArgs,
   VerifyResult,
+  GetFullProofArgs,
+  GetFullProofResult,
 } from "./types.js";
 import logger from "./utils/logger.js";
 import * as fs from "fs";
 import * as crypto from "crypto";
+import { createRequire } from "module";
 
-// Dynamic import for OpenTimeStamps library
+// Use createRequire to load the CommonJS opentimestamps module
+const require = createRequire(import.meta.url);
 let OpenTimestamps: any;
 
 /**
@@ -41,6 +45,8 @@ export class OtsClient {
   private bitcoinRpcUser?: string;
   private bitcoinRpcPassword?: string;
   private initialized = false;
+  // Simple in-memory storage for OTS proofs
+  private otsProofCache = new Map<string, string>();
 
   /**
    * Creates a new OtsClient instance
@@ -65,13 +71,58 @@ export class OtsClient {
     if (this.initialized) return;
     
     try {
-      OpenTimestamps = await import('opentimestamps');
+      logger.debug("Loading OpenTimeStamps library using require...");
+      // Use require for the CommonJS module
+      OpenTimestamps = require('opentimestamps');
+      
+      logger.debug({ 
+        mainKeys: Object.keys(OpenTimestamps),
+        hasOps: !!OpenTimestamps.Ops,
+        hasDetachedTimestampFile: !!OpenTimestamps.DetachedTimestampFile,
+        hasStamp: !!OpenTimestamps.stamp
+      }, "OpenTimeStamps library loaded, checking structure");
+      
+      // Basic validation - just check the most essential exports exist
+      if (!OpenTimestamps.Ops || !OpenTimestamps.DetachedTimestampFile || !OpenTimestamps.stamp) {
+        logger.error({
+          hasOps: !!OpenTimestamps.Ops,
+          hasDetachedTimestampFile: !!OpenTimestamps.DetachedTimestampFile,
+          hasStamp: !!OpenTimestamps.stamp,
+          actualKeys: Object.keys(OpenTimestamps)
+        }, "Missing expected exports from OpenTimeStamps library");
+        throw new Error("OpenTimeStamps library missing required exports (Ops, DetachedTimestampFile, or stamp)");
+      }
+      
+      // Check that required Ops are available
+      if (!OpenTimestamps.Ops.OpSHA256 || !OpenTimestamps.Ops.OpSHA1 || !OpenTimestamps.Ops.OpRIPEMD160) {
+        logger.error({
+          opsKeys: Object.keys(OpenTimestamps.Ops),
+          hasOpSHA256: !!OpenTimestamps.Ops.OpSHA256,
+          hasOpSHA1: !!OpenTimestamps.Ops.OpSHA1,
+          hasOpRIPEMD160: !!OpenTimestamps.Ops.OpRIPEMD160
+        }, "Missing required hash operations");
+        throw new Error("OpenTimeStamps library missing required hash operations");
+      }
+      
       this.initialized = true;
-      logger.debug("OpenTimeStamps library loaded successfully");
+      logger.info("OpenTimeStamps library initialized successfully");
+      
     } catch (error) {
-      logger.error({ error }, "Failed to load OpenTimeStamps library");
+      logger.error({ 
+        error, 
+        stack: error instanceof Error ? error.stack : undefined 
+      }, "Failed to load OpenTimeStamps library");
+      
+      if (error instanceof Error && error.message.includes('Cannot find module')) {
+        throw new OtsError(
+          "OpenTimeStamps library not found. Please ensure 'opentimestamps' package is installed: npm install opentimestamps",
+          OtsErrorCode.HASH_ERROR,
+          500,
+        );
+      }
+      
       throw new OtsError(
-        "Failed to initialize OpenTimeStamps library",
+        `Failed to initialize OpenTimeStamps library: ${error instanceof Error ? error.message : 'Unknown error'}`,
         OtsErrorCode.HASH_ERROR,
         500,
       );
@@ -155,15 +206,37 @@ export class OtsClient {
           throw new Error(`Unsupported algorithm: ${args.algorithm}`);
       }
 
-      // Create detached timestamp file from hash
-      const detached = OpenTimestamps.DetachedTimestampFile.fromHash(op, args.hash);
+      // Convert hex string to Buffer - the library expects Buffer not hex string
+      const hashBuffer = Buffer.from(args.hash, 'hex');
+      logger.debug(`Hash buffer length: ${hashBuffer.length} bytes`);
 
-      // Submit to calendar servers
-      await OpenTimestamps.stamp(detached);
+      // Create detached timestamp file from hash
+      const detached = OpenTimestamps.DetachedTimestampFile.fromHash(op, hashBuffer);
+
+      logger.debug("Calling OpenTimestamps.stamp() - this will use the library's default calendar servers");
+      
+      // Submit to calendar servers with timeout
+      // Wrap the stamp operation in a timeout to prevent hanging
+      const STAMP_TIMEOUT = 30000; // 30 seconds
+      const stampPromise = OpenTimestamps.stamp(detached);
+      
+      const timeoutPromise = new Promise<never>((_, reject) => {
+        setTimeout(() => {
+          reject(new Error(`Stamping operation timed out after ${STAMP_TIMEOUT / 1000} seconds`));
+        }, STAMP_TIMEOUT);
+      });
+
+      logger.debug(`Setting ${STAMP_TIMEOUT / 1000}s timeout for stamp operation`);
+      await Promise.race([stampPromise, timeoutPromise]);
+
+      logger.debug("Successfully called OpenTimestamps.stamp(), serializing proof");
 
       // Serialize the timestamp proof
       const otsBytes = detached.serializeToBytes();
       const otsHex = this.bytesToHex(otsBytes);
+
+      // Store the full OTS proof in the cache
+      this.otsProofCache.set(args.hash, otsHex);
 
       const result = {
         hash: args.hash,
@@ -180,9 +253,24 @@ export class OtsClient {
       return result;
 
     } catch (error) {
-      logger.error({ error, args }, "Failed to stamp hash");
+      logger.error({ error, args, stack: error instanceof Error ? error.stack : undefined }, "Failed to stamp hash");
+      
+      // Provide more specific error information
+      let errorMessage = "Failed to stamp hash";
+      if (error instanceof Error) {
+        if (error.message.includes('timeout') || error.message.includes('timed out')) {
+          errorMessage = "Timeout error: OpenTimeStamps operation took too long. This may be due to network issues or high server load. Please try again.";
+        } else if (error.message.includes('fetch')) {
+          errorMessage = "Network error: Unable to connect to OpenTimeStamps calendar servers. Please check your internet connection.";
+        } else if (error.message.includes('ENOTFOUND') || error.message.includes('ECONNREFUSED')) {
+          errorMessage = "Connection error: Cannot reach OpenTimeStamps calendar servers. Please check your network connectivity.";
+        } else {
+          errorMessage = `OpenTimeStamps library error: ${error.message}`;
+        }
+      }
+      
       throw new OtsError(
-        "Failed to stamp hash",
+        errorMessage,
         OtsErrorCode.STAMP_ERROR,
         500,
       );
@@ -409,7 +497,9 @@ export class OtsClient {
             throw new Error(`Unsupported algorithm: ${args.algorithm}`);
         }
 
-        detachedOriginal = OpenTimestamps.DetachedTimestampFile.fromHash(op, args.originalHash);
+        // Convert hex string to Buffer for the library
+        const originalHashBuffer = Buffer.from(args.originalHash, 'hex');
+        detachedOriginal = OpenTimestamps.DetachedTimestampFile.fromHash(op, originalHashBuffer);
       } else {
         throw new Error("Either originalData or originalHash must be provided");
       }
@@ -520,5 +610,34 @@ export class OtsClient {
     }
 
     return attestations;
+  }
+
+  /**
+   * Retrieves the full OTS proof for a given hash
+   * @param hash - Hash of the data
+   * @returns Promise resolving to the full OTS proof
+   */
+  async getFullOtsProof(hash: string): Promise<string | undefined> {
+    return this.otsProofCache.get(hash);
+  }
+
+  /**
+   * Gets the full OTS proof for a hash that was previously stamped
+   * @param args - Hash to retrieve proof for
+   * @returns Promise resolving to the full proof result
+   */
+  async getFullProof(args: GetFullProofArgs): Promise<GetFullProofResult> {
+    logger.debug({ hash: args.hash }, "Getting full OTS proof");
+    
+    const ots = this.otsProofCache.get(args.hash);
+    
+    const result = {
+      hash: args.hash,
+      ots: ots,
+      found: !!ots,
+    };
+
+    logger.info({ hash: result.hash, found: result.found }, "Full OTS proof lookup completed");
+    return result;
   }
 }
